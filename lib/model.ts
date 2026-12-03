@@ -1,25 +1,29 @@
-// The token radar's model (radar-2): one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model (radar-3): one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds the
 // pre-token protocols below the floor the radar exists to find. A protocol is pre-token when its
 // record carries no token (no market cap, no CoinGecko id, no symbol); the snapshot's live-token
 // protocols are kept apart and shown as the market's own values, never mixed into the ranked board.
 //
-// Implied value follows only from the snapshot's own figures. The multiple is not a constant the
-// author picked: it is the market's own mcap/TVL, the median of the live-token protocols in the
-// same category (the global median where a category has fewer than three live comps), clamped to
-// [0.05, 1.5] so one thin comp cannot set the price. A token that does not exist yet is worth less
-// than one that trades, so the multiple is discounted for launch risk, no liquidity and vesting.
+// Implied value follows only from the snapshot's own figures. The multiple is the market's own
+// mcap/TVL, and radar-3 prices it by partial pooling: the median of the live-token protocols in
+// the same category, shrunk toward the global median where a category has few live comps, so a
+// category with one comp does not set the price on its own and a category with many barely moves.
+// A token that does not exist yet is worth less than one that trades, so the multiple is discounted
+// for launch risk, no liquidity and vesting. Seven-day growth and age with no token adjust it.
 //
-//   multiple   = median(mcap_usd / tvl_usd) over live-token comps, same category, else global
+//   multiple   = (n x categoryMedian + 3 x globalMedian) / (n + 3), clamped to [0.05, 1.5]
+//                (n = live comps in the category; a category with none takes the global median)
 //   base       = tvl_usd x multiple x PRE_TOKEN_DISCOUNT (0.6)
-//   growth     = clamp(change_7d, -60, 120) per cent
-//   growthMult = 1 + (growth / 100) x GROWTH_WEIGHT (0.5)
-//   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
+//   growthMult = 1 + (clamp(change_7d, -60, 120) / 100) x GROWTH_WEIGHT (0.5)
+//                (change_7d unreported: 1.0, recorded as unreported, never guessed)
+//   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age unknown: 0.8, the middle of the range)
 //   implied    = max(1, round(base x growthMult x maturity))
 //
-// The dashboard recomputes every row from the same figures, so the page and board.json agree. No
-// protocol name is ever special-cased: the same function scores every row.
+// Every row carries its breakdown: the multiple and where it came from, the two multipliers, a
+// confidence band from the comps behind it and the data it had, and one line saying why it sits
+// where it does. The dashboard recomputes every row from the same figures, so the page and
+// board.json agree. No protocol name is ever special-cased: the same function scores every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -44,7 +48,11 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants, as the dashboard states them and the page recomputes with them. */
+/**
+ * The model's constants, as the dashboard states them and the page recomputes with them.
+ * The shrinkage pseudo-count is the whole of radar-3's pricing change: three imaginary
+ * comps at the global median, so a thin category cannot set the price alone.
+ */
 export interface ModelConstants {
   pre_token_discount: number;
   growth_weight: number;
@@ -53,10 +61,10 @@ export interface ModelConstants {
   maturity_floor: number;
   maturity_range: number;
   maturity_days: number;
-  unknown_age_days: number;
+  unknown_age_multiplier: number;
   multiple_min: number;
   multiple_max: number;
-  min_category_comps: number;
+  shrinkage_pseudo_count: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -67,14 +75,14 @@ export const MODEL: ModelConstants = {
   maturity_floor: 0.6,
   maturity_range: 0.4,
   maturity_days: 1095,
-  unknown_age_days: 365,
+  unknown_age_multiplier: 0.8,
   multiple_min: 0.05,
   multiple_max: 1.5,
-  min_category_comps: 3,
+  shrinkage_pseudo_count: 3,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -100,6 +108,9 @@ export interface DerivedMultiples {
   categories: CompMultiple[];
 }
 
+/** How much to trust one row: the comps behind its multiple and the data it had. */
+export type Confidence = 'High' | 'Medium' | 'Low';
+
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
   rank: number;
@@ -119,16 +130,23 @@ export interface BoardRow {
   model: {
     multiple: number;
     multiple_source: string;
+    category_comps: number;
     pre_token_discount: number;
     growth_pct: number;
+    growth_reported: boolean;
     growth_multiplier: number;
     maturity_multiplier: number;
     age_days: number | null;
+    confidence: Confidence;
+    reason: string;
   };
   farm_steps: string[];
+  est_cost_usd: number;
+  est_time_minutes: number;
+  hold_days: number;
 }
 
-/** The dashboard's compact view of one row, with farm plans generated in the page. */
+/** The dashboard's compact view of one row, with the farm plan generated in the page. */
 export interface RadarRow {
   rank: number;
   slug: string;
@@ -145,6 +163,11 @@ export interface RadarRow {
   growth_multiplier: number;
   maturity_multiplier: number;
   watchlist: boolean;
+  confidence: Confidence;
+  reason: string;
+  est_cost_usd: number;
+  est_time_minutes: number;
+  hold_days: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -214,10 +237,11 @@ export function isPreToken(p: SnapshotProtocol): boolean {
 }
 
 /**
- * The multiples the snapshot's live-token protocols set. A category with at least
- * `min_category_comps` live comps is priced by its own median mcap/TVL; every other category
- * falls back to the global median. Centralised exchanges are never comps: their tokens are
- * exchange equity, not protocol value. Every multiple is clamped to [multiple_min, multiple_max].
+ * The multiples the snapshot's live-token protocols set. Centralised exchanges are never comps:
+ * their tokens are exchange equity, not protocol value. A market cap of zero or less is nonsense
+ * data, never a comp. Every category with a live comp is listed with its raw median and its comp
+ * count; the shrinkage happens in multipleFor, so the table states what the market said and the
+ * multiple states what the model did with it.
  */
 export function deriveMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): DerivedMultiples {
   const byCategory = new Map<string, number[]>();
@@ -236,17 +260,50 @@ export function deriveMultiples(snapshot: Snapshot, model: ModelConstants = MODE
   const clamp = (n: number): number => round4(Math.min(model.multiple_max, Math.max(model.multiple_min, n)));
   const global = all.length > 0 ? clamp(median(all)) : 0.25;
   const categories: CompMultiple[] = [...byCategory.entries()]
-    .filter(([, ratios]) => ratios.length >= model.min_category_comps)
     .map(([category, ratios]) => ({ category, comps: ratios.length, multiple: clamp(median(ratios)) }))
     .sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
   return { global, global_comps: all.length, categories };
 }
 
-/** The multiple one category is priced at, and where it came from. */
-export function multipleFor(category: string | null, multiples: DerivedMultiples): { multiple: number; source: string } {
+/**
+ * The multiple one category is priced at: its raw median pulled toward the global median by
+ * `shrinkage_pseudo_count` imaginary comps, then clamped. A category with no live comps, and a
+ * protocol with no category, both take the global median straight.
+ */
+export function multipleFor(
+  category: string | null,
+  multiples: DerivedMultiples,
+  model: ModelConstants = MODEL,
+): { multiple: number; source: string; comps: number; raw: number | null } {
   const found = multiples.categories.find((c) => c.category === (category ?? 'Other'));
-  if (found !== undefined) return { multiple: found.multiple, source: `${found.category} median, ${found.comps} live comps` };
-  return { multiple: multiples.global, source: `global median, ${multiples.global_comps} live comps` };
+  if (found === undefined) {
+    return {
+      multiple: multiples.global,
+      source: `global median, ${multiples.global_comps} live comps`,
+      comps: 0,
+      raw: null,
+    };
+  }
+  const k = model.shrinkage_pseudo_count;
+  const shrunk = (found.comps * found.multiple + k * multiples.global) / (found.comps + k);
+  const clamped = round4(Math.min(model.multiple_max, Math.max(model.multiple_min, shrunk)));
+  return {
+    multiple: clamped,
+    source:
+      found.comps >= k
+        ? `${found.category} median ${found.multiple}, ${found.comps} live comps, shrunk toward global ${multiples.global}`
+        : `${found.category} median ${found.multiple}, ${found.comps} live comps, mostly global ${multiples.global}`,
+    comps: found.comps,
+    raw: found.multiple,
+  };
+}
+
+/** How much to trust one row: the comps behind its multiple and whether its growth and age were reported. */
+export function confidenceFor(comps: number, growthReported: boolean, ageDays: number | null): Confidence {
+  const complete = growthReported && ageDays !== null;
+  if (comps >= 5 && complete) return 'High';
+  if (comps < 3 || (!growthReported && ageDays === null)) return 'Low';
+  return 'Medium';
 }
 
 /** The multipliers and the implied value one protocol gets under `model` and `multiples`. */
@@ -255,17 +312,51 @@ export function impliedValue(
   asOf: string,
   multiples: DerivedMultiples,
   model: ModelConstants = MODEL,
-): { implied: number; multiple: number; source: string; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+): {
+  implied: number;
+  multiple: number;
+  source: string;
+  comps: number;
+  growthPct: number;
+  growthReported: boolean;
+  growthMult: number;
+  maturityMult: number;
+  age: number | null;
+  confidence: Confidence;
+  reason: string;
+} {
   const age = ageDays(asOf, protocol.listed_at);
-  const { multiple, source } = multipleFor(protocol.category, multiples);
-  const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  const { multiple, source, comps } = multipleFor(protocol.category, multiples, model);
+  // Unreported growth is neutral (1.0), never guessed at zero or at the average: the breakdown
+  // says unreported, and the confidence band drops a row that reports neither growth nor age.
+  const growthReported = protocol.change_7d !== null && Number.isFinite(protocol.change_7d);
+  const growthPct = growthReported
+    ? Math.min(model.growth_cap, Math.max(model.growth_floor, protocol.change_7d!))
+    : 0;
+  const growthMult = growthReported ? 1 + (growthPct / 100) * model.growth_weight : 1.0;
+  // Unknown age takes the middle of the maturity range (0.8), not a made-up year of history.
+  const maturityMult =
+    age === null
+      ? model.unknown_age_multiplier
+      : model.maturity_floor +
+        (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
   const base = protocol.tvl_usd * multiple * model.pre_token_discount;
   const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
-  return { implied, multiple, source, growthPct, growthMult, maturityMult, age };
+  const confidence = confidenceFor(comps, growthReported, age);
+  const growthText = growthReported
+    ? `7d ${protocol.change_7d! >= 0 ? '+' : ''}${protocol.change_7d!.toFixed(1)}%`
+    : '7d change unreported';
+  const ageText = age === null ? 'age unreported' : `${age} days with no token`;
+  const reason = `${source} · TVL ${formatUsd(protocol.tvl_usd)} · ${growthText} · ${ageText}`;
+  return { implied, multiple, source, comps, growthPct, growthReported, growthMult, maturityMult, age, confidence, reason };
+}
+
+/** Whole dollars, short: 2753981495 -> "$2.75B", 321000000 -> "$321.0M". */
+export function formatUsd(value: number): string {
+  if (value >= 1e9) return `$${(value / 1e9).toFixed(2)}B`;
+  if (value >= 1e6) return `$${(value / 1e6).toFixed(1)}M`;
+  if (value >= 1e3) return `$${(value / 1e3).toFixed(1)}K`;
+  return `$${Math.round(value)}`;
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -311,7 +402,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
 
   const scored = [...chosen.values()].map((p) => {
     const v = impliedValue(p, snapshot.as_of, multiples, model);
-    return { p, ...v };
+    const plan = farmPlan(p, v.age);
+    return { p, ...v, plan };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -332,13 +424,20 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     model: {
       multiple: s.multiple,
       multiple_source: s.source,
+      category_comps: s.comps,
       pre_token_discount: model.pre_token_discount,
       growth_pct: s.growthPct,
+      growth_reported: s.growthReported,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
       age_days: s.age,
+      confidence: s.confidence,
+      reason: s.reason,
     },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
+    farm_steps: s.plan.steps.map(stepText),
+    est_cost_usd: s.plan.estCostUsd,
+    est_time_minutes: s.plan.estTimeMinutes,
+    hold_days: s.plan.holdDays,
   }));
 }
 
@@ -371,11 +470,43 @@ function holdDaysFor(age: number | null): number {
   return 30;
 }
 
+// What one on-chain action costs, in whole dollars, by chain: a broad band, labelled an estimate
+// wherever it is shown. Ethereum mainnet is the expensive one; the L2s and Solana are near free.
+const GAS_BANDS: Array<{ chains: string[]; low: number; high: number }> = [
+  { chains: ['Ethereum'], low: 5, high: 20 },
+  { chains: ['Arbitrum', 'Optimism', 'Base', 'Polygon', 'BSC'], low: 0, high: 1 },
+  { chains: ['Solana'], low: 0, high: 1 },
+];
+
+/** The gas band for one chain, or the middle band for a chain the table does not name. */
+export function gasBandFor(chain: string): { low: number; high: number } {
+  for (const band of GAS_BANDS) {
+    if (band.chains.includes(chain)) return band;
+  }
+  return { low: 1, high: 5 };
+}
+
+/** The cheapest chain to act on, for the plan's cost line. */
+export function cheapestChain(chains: string[]): string {
+  let best = chains[0] ?? 'Ethereum';
+  let bestHigh = Number.POSITIVE_INFINITY;
+  for (const chain of chains) {
+    const band = gasBandFor(chain);
+    if (band.high < bestHigh) {
+      bestHigh = band.high;
+      best = chain;
+    }
+  }
+  return best;
+}
+
 /** The category's one action, in the words a farmer can follow. */
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
   if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Supply $${capital} of USDC to ${name} on ${chain} and keep the position open.`;
+  // 'Indexes' contains 'dex': the index branch comes first, or an index token is farmed as a pool.
+  if (c.includes('index')) return `Buy $${capital} of ${name}'s index token on ${chain} and hold it.`;
   if (c.includes('dex')) return `Provide $${capital} of liquidity to ${name}'s main pool on ${chain} and keep the position open.`;
   if (c.includes('yield') || c.includes('leveraged farm')) return `Deposit $${capital} into ${name}'s highest-TVL vault on ${chain} and keep the shares.`;
   if (c.includes('bridge')) return `Bridge $${capital} of USDC to ${chain} through ${name} and use the bridged funds in its app.`;
@@ -388,7 +519,6 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   if (c.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy.`;
   if (c.includes('payment')) return `Route $${capital} through ${name} on ${chain} and keep the receipt.`;
   if (c.includes('chain')) return `Bridge $${capital} to ${name}'s chain and use one of its native apps.`;
-  if (c.includes('index')) return `Buy $${capital} of ${name}'s index token on ${chain} and hold it.`;
   if (c.includes('privacy')) return `Deposit $${capital} through ${name} on ${chain} and keep the receipt.`;
   if (c.includes('launchpad')) return `Stake $${capital} in ${name}'s launch pool on ${chain} and join one sale.`;
   if (c.includes('locker')) return `Lock $${capital} of tokens in ${name} on ${chain} for the longest term you accept.`;
@@ -397,16 +527,30 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
 }
 
+/** A farm plan with its totals: six steps, what they cost all together, and how long they take. */
+export interface FarmPlan {
+  steps: FarmStep[];
+  estCostUsd: number;
+  estTimeMinutes: number;
+  holdDays: number;
+}
+
 /**
  * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
  * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * Gas follows the cheapest chain the protocol runs on, so a Solana plan costs under a dollar a step
+ * and an Ethereum one says so. The totals count the setup plus one round of the core action and one
+ * weekly repeat, not a year of them; the hold is stated in days beside them. Nothing here promises
+ * a token or a reward.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
-  const chain = chainOf(p);
+export function farmPlan(p: SnapshotProtocol, age: number | null): FarmPlan {
+  const chain = cheapestChain(p.chains);
+  const gas = gasBandFor(chain);
+  const gasText = gas.high <= 1 ? 'under $1 in network fees' : `$${gas.low}–$${gas.high} in network fees`;
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
-  return [
+  const steps: FarmStep[] = [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
       cost: 'under $3 of gas for the first transaction',
@@ -414,12 +558,12 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
     },
     {
       text: action,
-      cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`,
+      cost: `$${capital} of capital and about $${gas.high} of gas`,
       time: '15 minutes to set up',
     },
     {
       text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
-      cost: 'about $2 of gas a week',
+      cost: `about $${gas.high} of gas a week`,
       time: '10 minutes a week',
     },
     {
@@ -438,6 +582,12 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '5 minutes',
     },
   ];
+  return {
+    steps,
+    estCostUsd: capital + gas.high * 3,
+    estTimeMinutes: 5 + 15 + 10 + 10 + 5,
+    holdDays: hold,
+  };
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
@@ -476,6 +626,11 @@ export function radarRow(row: BoardRow, onWatchlist: boolean): RadarRow {
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     watchlist: onWatchlist,
+    confidence: row.model.confidence,
+    reason: row.model.reason,
+    est_cost_usd: row.est_cost_usd,
+    est_time_minutes: row.est_time_minutes,
+    hold_days: row.hold_days,
   };
 }
 
